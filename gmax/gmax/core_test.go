@@ -297,3 +297,122 @@ func TestDeterministic(t *testing.T) {
 		t.Fatal("non deterministic")
 	}
 }
+
+func TestCrossChunkSkip(t *testing.T) {
+	bad := rec(3, nil)
+	bad = append(hdr(3, 2000), make([]byte, 2000*4+1)...)
+	data := append(bad, rec(1, []uint32{5, 6})...)
+	vv, ee := runAll(data, 7)
+	if len(vv) != 1 || vv[0] != 6 || !eqE(ee, []ErrCode{ErrTooLong}) {
+		t.Fatalf("cross chunk skip: %v %v", vv, ee)
+	}
+	vv, ee = runAll(data, len(data))
+	if len(vv) != 1 || vv[0] != 6 || !eqE(ee, []ErrCode{ErrTooLong}) {
+		t.Fatalf("whole skip: %v %v", vv, ee)
+	}
+}
+
+func TestTruncEveryPrefix(t *testing.T) {
+	recs := append(corpus(5, 6), rec(3, []uint32{9, 1})...)
+	// 记录边界：前缀恰好落在边界上时不应报截断。
+	bounds := map[int]bool{}
+	off := 0
+	for _, r := range records(5, 6) {
+		off += len(r)
+		bounds[off] = true
+	}
+	off += len(rec(3, []uint32{9, 1}))
+	bounds[off] = true
+	whole, _ := runAll(recs, len(recs))
+	for k := 1; k < len(recs); k++ {
+		vv, ee := runAll(recs[:k], k)
+		if len(vv) > len(whole) || !eq(vv, whole[:len(vv)]) {
+			t.Fatalf("prefix %d mismatch", k)
+		}
+		if bounds[k] {
+			continue
+		}
+		if len(ee) == 0 || ee[len(ee)-1] != ErrTrunc {
+			t.Fatalf("prefix %d missing trunc: %v", k, ee)
+		}
+	}
+}
+
+func TestEmptyChunks(t *testing.T) {
+	a0, e0 := runAll(mix, len(mix))
+	b0, eb0 := splitAt(mix, []int{0, 0, 0, len(mix), len(mix)})
+	if !eq(a0, b0) || !eqE(e0, eb0) {
+		t.Fatalf("empty cut mismatch")
+	}
+	a, ea := runAll(mix, len(mix))
+	b, eb := runAll(mix, 1)
+	if !eq(a, b) || !eqE(ea, eb) {
+		t.Fatalf("chunk size independence")
+	}
+	p := New()
+	for i := 0; i < 3; i++ {
+		v, _ := p.Feed(nil)
+		if len(v) != 0 {
+			t.Fatalf("nil chunk produced results")
+		}
+	}
+}
+
+func TestCloseIdempotent(t *testing.T) {
+	p := New()
+	p.Feed(hdr(2, 9))
+	if err := p.Close(); err == nil {
+		t.Fatal("expected close error")
+	}
+	p.Close()
+	if !eqE(p.Errors(), []ErrCode{ErrTrunc}) {
+		t.Fatalf("double close: %v", p.Errors())
+	}
+}
+
+func TestMaxCountExactly(t *testing.T) {
+	vals := make([]uint32, MaxCount)
+	for i := range vals {
+		vals[i] = uint32(i)
+	}
+	vv, ee := runAll(rec(3, vals), 3)
+	if len(vv) != 1 || vv[0] != float64(MaxCount-1) || len(ee) != 0 {
+		t.Fatalf("max count: %v %v", vv, ee)
+	}
+	vn, ee := runAll(rec(2, append(vals, 7)), 3)
+	if len(ee) != 1 || ee[0] != ErrTooLong || len(vn) != 0 {
+		t.Fatalf("over max count: %v %v", vn, ee)
+	}
+}
+
+func TestInterleavedParsers(t *testing.T) {
+	a, b := New(), New()
+	va, _ := a.Feed(rec(1, []uint32{5}))
+	half := rec(3, []uint32{1, 9})
+	vb, _ := b.Feed(half[:3])
+	va2, _ := a.Feed(rec(2, []uint32{3, 4}))
+	vb2, _ := b.Feed(half[3:])
+	b.Close()
+	sum := append(va, va2...)
+	if len(sum) != 2 || sum[0] != 5 || sum[1] != 4 {
+		t.Fatalf("parser a: %v", sum)
+	}
+	if len(vb)+len(vb2) != 1 || vb2[0] != 9 {
+		t.Fatalf("parser b: %v %v", vb, vb2)
+	}
+}
+
+// records 生成与 corpus 相同种子的逐条记录切片。
+func records(seed int64, n int) [][]byte {
+	rnd := rand.New(rand.NewSource(seed))
+	out := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		k := rnd.Intn(6) + 1
+		vals := make([]uint32, k)
+		for j := range vals {
+			vals[j] = uint32(rnd.Intn(1000))
+		}
+		out = append(out, rec(rnd.Intn(3)+1, vals))
+	}
+	return out
+}
